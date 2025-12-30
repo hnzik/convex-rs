@@ -19,13 +19,17 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::{
     base_client::{
         BaseConvexClient,
+        MessageResult,
         SubscriberId,
     },
     client::{
+        AuthErrorCallback,
         QueryResults,
         QuerySubscription,
     },
     sync::{
+        AuthError,
+        AuthErrorAction,
         ProtocolResponse,
         ReconnectProtocolReason,
         ReconnectRequest,
@@ -80,16 +84,30 @@ pub struct UnsubscribeRequest {
     pub subscriber_id: SubscriberId,
 }
 
+/// Result of worker operations that may require special handling
+enum WorkerResult {
+    /// Continue normally
+    Ok,
+    /// Need to reconnect due to protocol error
+    Reconnect(ReconnectProtocolReason),
+    /// Auth error occurred, needs callback handling
+    AuthError(AuthError),
+    /// Client should disconnect entirely (reserved for future use)
+    #[allow(dead_code)]
+    Disconnect,
+}
+
 pub async fn worker<T: SyncProtocol>(
     mut protocol_response_receiver: mpsc::Receiver<ProtocolResponse>,
     mut client_request_receiver: mpsc::UnboundedReceiver<ClientRequest>,
     mut watch_sender: broadcast::Sender<QueryResults>,
     mut base_client: BaseConvexClient,
     mut protocol_manager: T,
+    on_auth_error: Option<AuthErrorCallback>,
 ) -> Infallible {
     let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
     loop {
-        let e = loop {
+        let result = loop {
             match _worker_once(
                 &mut protocol_response_receiver,
                 &mut client_request_receiver,
@@ -99,27 +117,79 @@ pub async fn worker<T: SyncProtocol>(
             )
             .await
             {
-                Ok(()) => backoff.reset(),
-                Err(e) => break e,
+                WorkerResult::Ok => backoff.reset(),
+                other => break other,
             }
         };
 
-        let delay = backoff.fail(&mut rand::rng());
-        tracing::error!(
-            "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
-        );
-        tokio::time::sleep(delay).await;
+        match result {
+            WorkerResult::Ok => unreachable!(),
+            WorkerResult::Reconnect(reason) => {
+                let delay = backoff.fail(&mut rand::rng());
+                tracing::error!(
+                    "Convex Client Worker failed: {reason:?}. Backing off for {delay:?} and \
+                     retrying."
+                );
+                tokio::time::sleep(delay).await;
 
-        // Tell the sync protocol to reconnect followed by an immediate resend of
-        // ongoing queries/mutations. It's important these happen together to
-        // ensure mutation ordering.
-        protocol_manager
-            .reconnect(ReconnectRequest {
-                reason: e,
-                max_observed_timestamp: base_client.max_observed_timestamp(),
-            })
-            .await;
-        base_client.resend_ongoing_queries_mutations();
+                // Tell the sync protocol to reconnect followed by an immediate resend of
+                // ongoing queries/mutations. It's important these happen together to
+                // ensure mutation ordering.
+                protocol_manager
+                    .reconnect(ReconnectRequest {
+                        reason,
+                        max_observed_timestamp: base_client.max_observed_timestamp(),
+                    })
+                    .await;
+                base_client.resend_ongoing_queries_mutations();
+            },
+            WorkerResult::AuthError(auth_error) => {
+                // Handle auth error via callback or default behavior
+                let action = match &on_auth_error {
+                    Some(callback) => callback(&auth_error),
+                    None => {
+                        tracing::warn!(
+                            "Auth error with no callback configured, clearing auth: {}",
+                            auth_error.error_message
+                        );
+                        AuthErrorAction::ClearAuth
+                    },
+                };
+
+                match action {
+                    AuthErrorAction::RefreshToken(new_token) => {
+                        tracing::info!("Refreshing auth token after auth error");
+                        base_client.set_auth(AuthenticationToken::User(new_token));
+                        // Continue without reconnecting - just send the new token
+                    },
+                    AuthErrorAction::ClearAuth => {
+                        tracing::info!("Clearing auth after auth error");
+                        base_client.clear_auth();
+                        // Continue without reconnecting
+                    },
+                    AuthErrorAction::Disconnect => {
+                        tracing::info!("Disconnecting after auth error");
+                        // Signal disconnect and let the reconnect loop handle it
+                        protocol_manager
+                            .reconnect(ReconnectRequest {
+                                reason: format!("AuthError: {}", auth_error.error_message),
+                                max_observed_timestamp: base_client.max_observed_timestamp(),
+                            })
+                            .await;
+                        // Don't resend queries - we're disconnecting
+                        // The infinite loop will continue but without valid auth
+                        // TODO: Consider adding a way to fully terminate the worker
+                        base_client.clear_auth();
+                    },
+                }
+            },
+            WorkerResult::Disconnect => {
+                tracing::info!("Worker disconnecting");
+                // For now, just clear auth and continue
+                // TODO: Add proper shutdown mechanism
+                base_client.clear_auth();
+            },
+        }
         // We'll flush messages from base_client inside the next call to
         // `_worker_once`.
     }
@@ -131,20 +201,27 @@ async fn _worker_once<T: SyncProtocol>(
     watch_sender: &mut broadcast::Sender<QueryResults>,
     base_client: &mut BaseConvexClient,
     protocol_manager: &mut T,
-) -> Result<(), ReconnectProtocolReason> {
+) -> WorkerResult {
     // If there are any outgoing messages to flush (e.g. from an outer reconnect),
     // do so first.
-    communicate(
+    if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) = communicate(
         base_client,
         protocol_response_receiver,
         watch_sender,
         protocol_manager,
     )
-    .await?;
+    .await
+    {
+        return result;
+    }
 
     tokio::select! {
         Some(protocol_response) = protocol_response_receiver.recv() => {
-            handle_protocol_response(base_client, watch_sender, protocol_response)?;
+            if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) =
+                handle_protocol_response(base_client, watch_sender, protocol_response)
+            {
+                return result;
+            }
         }
         Some(client_request) = client_request_receiver.recv() => {
             match client_request {
@@ -155,13 +232,16 @@ async fn _worker_once<T: SyncProtocol>(
                         args,
                     } =  query;
                     let subscriber_id = base_client.subscribe(udf_path, args);
-                    communicate(
+                    if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) = communicate(
                         base_client,
                         protocol_response_receiver,
                         watch_sender,
                         protocol_manager,
                     )
-                    .await?;
+                    .await
+                    {
+                        return result;
+                    }
 
                     let watch = BroadcastStream::new(watch);
                     let subscription = QuerySubscription {
@@ -179,13 +259,16 @@ async fn _worker_once<T: SyncProtocol>(
                     } = mutation;
                     let result_receiver = base_client
                         .mutation(udf_path, args);
-                        communicate(
+                        if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) = communicate(
                             base_client,
                             protocol_response_receiver,
                             watch_sender,
                             protocol_manager,
                         )
-                        .await?;
+                        .await
+                        {
+                            return result;
+                        }
                     let _ = tx.send(result_receiver);
                 },
                 ClientRequest::Action(action, tx) => {
@@ -195,35 +278,44 @@ async fn _worker_once<T: SyncProtocol>(
                     } = action;
                     let result_receiver = base_client
                         .action(udf_path, args);
-                        communicate(
+                        if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) = communicate(
                             base_client,
                             protocol_response_receiver,
                             watch_sender,
                             protocol_manager,
                         )
-                        .await?;
+                        .await
+                        {
+                            return result;
+                        }
                     let _ = tx.send(result_receiver);
                 },
                 ClientRequest::Unsubscribe(unsubscribe) => {
                     let UnsubscribeRequest {subscriber_id} = unsubscribe;
                     base_client.unsubscribe(subscriber_id);
-                    communicate(
+                    if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) = communicate(
                         base_client,
                         protocol_response_receiver,
                         watch_sender,
                         protocol_manager,
                     )
-                    .await?;
+                    .await
+                    {
+                        return result;
+                    }
                 },
                 ClientRequest::Authenticate(authenticate) => {
                     base_client.set_auth(authenticate.token);
-                    communicate(
+                    if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) = communicate(
                         base_client,
                         protocol_response_receiver,
                         watch_sender,
                         protocol_manager,
                     )
-                    .await?;
+                    .await
+                    {
+                        return result;
+                    }
                 },
             }
         },
@@ -231,7 +323,7 @@ async fn _worker_once<T: SyncProtocol>(
         // are closed
         else => (),
     }
-    Ok(())
+    WorkerResult::Ok
 }
 
 /// Flush all messages to the protocol while processing server mesages.
@@ -240,7 +332,7 @@ async fn communicate<P: SyncProtocol>(
     protocol_response_receiver: &mut mpsc::Receiver<ProtocolResponse>,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     protocol: &mut P,
-) -> Result<(), ReconnectProtocolReason> {
+) -> WorkerResult {
     while let Some(modification) = base_client.pop_next_message() {
         let mut send_future = protocol.send(modification);
         loop {
@@ -249,29 +341,42 @@ async fn communicate<P: SyncProtocol>(
                // Keep processing protocol responses while waiting so that we
                // don't deadlock with the websocket worker.
                Some(protocol_response) = protocol_response_receiver.recv() => {
-                   handle_protocol_response(base_client, watch_sender, protocol_response)?;
+                   if let result @ (WorkerResult::Reconnect(_) | WorkerResult::AuthError(_)) =
+                       handle_protocol_response(base_client, watch_sender, protocol_response)
+                   {
+                       return result;
+                   }
                }
             }
         }
     }
-    Ok(())
+    WorkerResult::Ok
 }
 
 fn handle_protocol_response(
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     protocol_response: ProtocolResponse,
-) -> Result<(), ReconnectProtocolReason> {
+) -> WorkerResult {
     match protocol_response {
         ProtocolResponse::ServerMessage(msg) => {
-            if let Some(subscriber_id_to_latest_value) = base_client.receive_message(msg)? {
-                // Notify watchers of the new consistent query results at new timestamp
-                let _ = watch_sender.send(subscriber_id_to_latest_value);
+            match base_client.receive_message(msg) {
+                MessageResult::Success(Some(subscriber_id_to_latest_value)) => {
+                    // Notify watchers of the new consistent query results at new timestamp
+                    let _ = watch_sender.send(subscriber_id_to_latest_value);
+                },
+                MessageResult::Success(None) => {},
+                MessageResult::AuthError(auth_error) => {
+                    return WorkerResult::AuthError(auth_error);
+                },
+                MessageResult::ReconnectNeeded(reason) => {
+                    return WorkerResult::Reconnect(reason);
+                },
             }
         },
         ProtocolResponse::Failure => {
-            return Err("ProtocolFailure".into());
+            return WorkerResult::Reconnect("ProtocolFailure".into());
         },
     }
-    Ok(())
+    WorkerResult::Ok
 }

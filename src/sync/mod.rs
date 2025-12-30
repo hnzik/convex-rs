@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use convex_sync_types::{
     ClientMessage,
+    IdentityVersion,
     Timestamp,
 };
 use tokio::sync::mpsc;
@@ -23,6 +24,26 @@ pub struct ReconnectRequest {
 pub type ReconnectProtocolReason = String;
 
 pub type ServerMessage = convex_sync_types::ServerMessage<Value>;
+
+/// Information about an authentication error from the server
+#[derive(Debug, Clone)]
+pub struct AuthError {
+    /// The error message describing why authentication failed
+    pub error_message: String,
+    /// The identity version that was rejected, if known
+    pub base_version: Option<IdentityVersion>,
+}
+
+/// Action to take when an authentication error occurs
+#[derive(Debug, Clone)]
+pub enum AuthErrorAction {
+    /// Provide a new token to retry authentication
+    RefreshToken(String),
+    /// Clear the current auth and continue without authentication
+    ClearAuth,
+    /// Disconnect the client entirely
+    Disconnect,
+}
 
 #[derive(Debug)]
 pub enum ProtocolResponse {

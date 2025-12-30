@@ -35,12 +35,24 @@ use crate::ConvexClient;
 use crate::{
     convex_logs,
     sync::{
+        AuthError,
         ReconnectProtocolReason,
         ServerMessage,
     },
     value::Value,
     ConvexError,
 };
+
+/// The result of processing a server message
+#[derive(Debug)]
+pub enum MessageResult {
+    /// Message processed successfully, optionally with updated query results
+    Success(Option<QueryResults>),
+    /// An authentication error occurred that needs special handling
+    AuthError(AuthError),
+    /// A protocol error occurred that requires reconnection
+    ReconnectNeeded(ReconnectProtocolReason),
+}
 
 mod request_manager;
 use request_manager::{
@@ -417,15 +429,27 @@ impl OptimisticQueryResults {
 /// code to the background thread:
 /// ```no_run
 /// use convex::base_client::BaseConvexClient;
-/// use convex::Value;
+/// use convex::{MessageResult, Value};
 /// use convex_sync_types::ServerMessage;
 ///
 /// fn on_receive_server_message(mut base_client: BaseConvexClient, msg: ServerMessage<Value>) {
-///     let res = base_client.receive_message(msg).expect("Base client error");
-///     if let Some(latest_result_map) = res {
-///         for (subscriber_id, function_result) in latest_result_map.iter() {
-///             // Notify components of the updated_value
-///         }
+///     match base_client.receive_message(msg) {
+///         MessageResult::Success(Some(latest_result_map)) => {
+///             for (subscriber_id, function_result) in latest_result_map.iter() {
+///                 // Notify components of the updated_value
+///             }
+///         },
+///         MessageResult::Success(None) => {
+///             // No query results changed
+///         },
+///         MessageResult::AuthError(auth_error) => {
+///             // Handle auth error - token may have expired
+///             eprintln!("Auth error: {}", auth_error.error_message);
+///         },
+///         MessageResult::ReconnectNeeded(reason) => {
+///             // Protocol error, need to reconnect
+///             eprintln!("Reconnect needed: {}", reason);
+///         },
 ///     }
 /// }
 /// ```
@@ -600,22 +624,25 @@ impl BaseConvexClient {
     }
 
     /// Given a message from a Server, update the base state accordingly.
-    pub fn receive_message(
-        &mut self,
-        message: ServerMessage,
-    ) -> Result<Option<QueryResults>, ReconnectProtocolReason> {
+    pub fn receive_message(&mut self, message: ServerMessage) -> MessageResult {
         match message {
             ServerMessage::Transition { end_version, .. } => {
                 self.observe_timestamp(end_version.ts);
-                self.remote_query_set.transition(message)?;
+                if let Err(e) = self.remote_query_set.transition(message) {
+                    return MessageResult::ReconnectNeeded(e);
+                }
                 let completed_requests = self
                     .request_manager
                     .remove_and_notify_completed(end_version.ts);
-                let changed_query_ids = self.on_query_result_changes(completed_requests)?;
-                for (id, result) in changed_query_ids {
-                    self.state.latest_results.results.insert(id, result);
+                match self.on_query_result_changes(completed_requests) {
+                    Ok(changed_query_ids) => {
+                        for (id, result) in changed_query_ids {
+                            self.state.latest_results.results.insert(id, result);
+                        }
+                        return MessageResult::Success(Some(self.state.latest_results.clone()));
+                    },
+                    Err(e) => return MessageResult::ReconnectNeeded(e),
                 }
-                return Ok(Some(self.state.latest_results.clone()));
             },
             ServerMessage::MutationResponse {
                 request_id,
@@ -631,29 +658,31 @@ impl BaseConvexClient {
                     self.observe_timestamp(ts);
                 }
                 let request_id = RequestId::new(request_id);
-                self.request_manager.update_request(
+                if let Err(e) = self.request_manager.update_request(
                     &request_id,
                     RequestType::Mutation,
                     result.into(),
                     ts,
-                )?;
+                ) {
+                    return MessageResult::ReconnectNeeded(e);
+                }
             },
             ServerMessage::AuthError {
                 error_message,
                 base_version,
                 ..
             } => {
-                tracing::error!(
-                    "AuthError: {error_message} for identity version {base_version:?}. Restarting \
-                     protocol."
+                tracing::warn!(
+                    "AuthError: {error_message} for identity version {base_version:?}."
                 );
-                return Err(format!(
-                    "AuthError: {error_message} for identity version {base_version:?}"
-                ));
+                return MessageResult::AuthError(AuthError {
+                    error_message,
+                    base_version,
+                });
             },
             ServerMessage::FatalError { error_message } => {
                 tracing::error!("FatalError: {error_message}. Restarting protocol.");
-                return Err(format!("FatalError: {error_message}"));
+                return MessageResult::ReconnectNeeded(format!("FatalError: {error_message}"));
             },
             ServerMessage::ActionResponse {
                 request_id,
@@ -664,12 +693,14 @@ impl BaseConvexClient {
                     convex_logs!("{}", log_line);
                 }
                 let request_id = RequestId::new(request_id);
-                self.request_manager.update_request(
+                if let Err(e) = self.request_manager.update_request(
                     &request_id,
                     RequestType::Action,
                     result.into(),
                     None,
-                )?;
+                ) {
+                    return MessageResult::ReconnectNeeded(e);
+                }
             },
             ServerMessage::Ping => {
                 // Do nothing
@@ -677,10 +708,19 @@ impl BaseConvexClient {
             ServerMessage::TransitionChunk { .. } => {
                 // The Rust client should never receive TransitionChunk messages
                 // as this feature is only enabled for npm clients
-                return Err("Unexpected TransitionChunk message received".to_string());
+                return MessageResult::ReconnectNeeded(
+                    "Unexpected TransitionChunk message received".to_string(),
+                );
             },
         }
-        Ok(None)
+        MessageResult::Success(None)
+    }
+
+    /// Clear the authentication token. Used after auth errors to prevent
+    /// infinite reconnect loops.
+    pub fn clear_auth(&mut self) {
+        let message = self.state.set_auth(AuthenticationToken::None);
+        self.outgoing_message_queue.push_back(message);
     }
 
     /// Grab a snapshot of the latest query results to all subscribed queries.

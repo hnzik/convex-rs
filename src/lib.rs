@@ -55,15 +55,21 @@ pub use client::{
         QuerySetSubscription,
         QuerySubscription,
     },
+    AuthErrorCallback,
     ConvexClient,
     ConvexClientBuilder,
 };
-pub use sync::WebSocketState;
+pub use sync::{
+    AuthError,
+    AuthErrorAction,
+    WebSocketState,
+};
 
 pub mod base_client;
 #[doc(inline)]
 pub use base_client::{
     FunctionResult,
+    MessageResult,
     QueryResults,
     SubscriberId,
 };

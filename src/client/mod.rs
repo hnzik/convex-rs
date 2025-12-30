@@ -46,12 +46,23 @@ use crate::{
     },
     sync::{
         web_socket_manager::WebSocketManager,
+        AuthError,
+        AuthErrorAction,
         SyncProtocol,
         WebSocketState,
     },
     value::Value,
     FunctionResult,
 };
+
+/// Callback type for handling authentication errors.
+///
+/// The callback receives the [`AuthError`] and should return an [`AuthErrorAction`]
+/// indicating how to proceed:
+/// - `AuthErrorAction::RefreshToken(new_token)` - retry with a new token
+/// - `AuthErrorAction::ClearAuth` - clear auth and continue anonymously
+/// - `AuthErrorAction::Disconnect` - close the connection
+pub type AuthErrorCallback = Arc<dyn Fn(&AuthError) -> AuthErrorAction + Send + Sync>;
 
 pub mod subscription;
 mod worker;
@@ -163,6 +174,7 @@ impl ConvexClient {
             watch_sender,
             base_client,
             protocol,
+            builder.on_auth_error,
         ));
         let client = ConvexClient {
             listen_handle: Some(Arc::new(listen_handle)),
@@ -400,6 +412,7 @@ pub struct ConvexClientBuilder {
     deployment_url: String,
     client_id: Option<String>,
     on_state_change: Option<mpsc::Sender<WebSocketState>>,
+    on_auth_error: Option<AuthErrorCallback>,
 }
 
 impl ConvexClientBuilder {
@@ -409,6 +422,7 @@ impl ConvexClientBuilder {
             deployment_url: deployment_url.to_string(),
             client_id: None,
             on_state_change: None,
+            on_auth_error: None,
         }
     }
 
@@ -422,6 +436,39 @@ impl ConvexClientBuilder {
     /// state.
     pub fn with_on_state_change(mut self, on_state_change: mpsc::Sender<WebSocketState>) -> Self {
         self.on_state_change = Some(on_state_change);
+        self
+    }
+
+    /// Set a callback to handle authentication errors.
+    ///
+    /// When an auth token expires or is invalid, the callback will be invoked
+    /// with the error details. The callback should return an [`AuthErrorAction`]
+    /// to specify how to proceed:
+    ///
+    /// - `AuthErrorAction::RefreshToken(new_token)` - retry with a new token
+    /// - `AuthErrorAction::ClearAuth` - clear auth and continue anonymously
+    /// - `AuthErrorAction::Disconnect` - close the connection
+    ///
+    /// If no callback is set, the default behavior is `AuthErrorAction::ClearAuth`.
+    ///
+    /// ```no_run
+    /// # use convex::{ConvexClientBuilder, AuthErrorAction};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main]
+    /// # async fn main() -> anyhow::Result<()> {
+    /// let client = ConvexClientBuilder::new("https://cool-music-123.convex.cloud")
+    ///     .with_on_auth_error(Arc::new(|error| {
+    ///         eprintln!("Auth error: {}", error.error_message);
+    ///         // Could refresh the token here
+    ///         AuthErrorAction::ClearAuth
+    ///     }))
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_on_auth_error(mut self, on_auth_error: AuthErrorCallback) -> Self {
+        self.on_auth_error = Some(on_auth_error);
         self
     }
 
@@ -516,6 +563,7 @@ pub mod tests {
                 watch_sender,
                 base_client,
                 test_protocol.clone(),
+                None, // No auth error callback for tests
             ));
 
             let client = ConvexClient {
